@@ -65,6 +65,27 @@ def _side(expr: str, var: str):
     return a, b, c
 
 
+def _left_side(pre: str):
+    """The expression written just before a final '=' in `pre` ('solve 3x + 1 =' -> '3x + 1'), or None when there is
+    none. Collected token by token from the right; an English word ends it ('solve', 'roots', 'of')."""
+    if not pre.endswith("="):
+        return None
+    toks = []
+    for t in reversed(pre[:-1].split()):
+        if re.fullmatch(r"[-+0-9a-z.^²³⁴*/()]+", t) and not re.fullmatch(r"[a-z]{2,}", t):
+            toks.append(t)
+            continue
+        break
+    return " ".join(reversed(toks)) or None
+
+
+def _names_a_function(lhs: str, var: str, question: str) -> bool:
+    """'f(x)' or a lone other letter ('y') on the left, in a question that asks for roots or zeros: 'the zeros of
+    y = x^2 - 4' are where the function is 0. 'Solve y = x^2 for x' asks to rearrange a formula instead."""
+    named = re.fullmatch(r"[a-z]\(\s*" + var + r"\s*\)", lhs) or (re.fullmatch(r"[a-z]", lhs) and lhs != var)
+    return bool(named) and bool(re.search(r"\b(roots?|zeros?|x-intercepts?)\b", question.lower()))
+
+
 def _polynomial(question: str):
     """'... 2x^2 - 3x + 1 = 0 ...' -> (a, b, c), moving the right side over; None when there is no quadratic."""
     m = re.search(r"([-+0-9.\s/]*[a-z](?:\^2|²|\*\*2)[-+0-9a-z.\s/^²*]*?)(?:=\s*([-+0-9a-z.\s/^²*]+?))?(?:\s*(?:[?,;]|\.(?!\d)|$|for|where))",
@@ -73,12 +94,26 @@ def _polynomial(question: str):
         return None
     pre = question.lower()[:m.start(1)].rstrip()
     term_before = re.search(r"(?:\d[a-z]?|(?<![a-z])[a-z]|\))$", pre)          # '7x', '3', 'x', ')' — not 'solve'
-    if re.search(r"[0-9a-z)]\s*[-+*/]$", pre) or (term_before and m.group(1).lstrip()[:1] in "+-"):
-        return None                  # the expression continues to the left ('y = 3 + 7x - 22x^2'): never read a part
+    if re.search(r"[0-9a-z)]\s*[-+*/]$", pre) or term_before:
+        # the expression continues to the left ('y = 3 + 7x - 22x^2') or is multiplied by what stands there
+        # ('E = m c^2'): never read a part
+        return None
     left = m.group(1).strip()
     var = re.search(r"([a-z])(?:\^2|²|\*\*2)", left).group(1)
-    l = _side(left, var)
-    r = _side(m.group(2).strip(), var) if m.group(2) else (0.0, 0.0, 0.0)
+    if pre.endswith("="):
+        # 12-30: the quadratic is the RIGHT side ('solve y = x^2 for x', '3x + 1 = x^2'): it was read as '= 0', a
+        # wrong root. Only a left side that is itself a polynomial in the unknown is moved over; anything else
+        # ('y', 'E') declines, and the typed-formula fallback rearranges the formula instead.
+        lhs = _left_side(pre)
+        if lhs is None or m.group(2):
+            return None
+        if _names_a_function(lhs, var, question):
+            l, r = _side(left, var), (0.0, 0.0, 0.0)          # 'the zeros of f(x) = x^2 - 4': the function = 0
+        else:
+            l, r = _side(lhs, var), _side(left, var)
+    else:
+        l = _side(left, var)
+        r = _side(m.group(2).strip(), var) if m.group(2) else (0.0, 0.0, 0.0)
     if l is None or r is None:
         return None
     return {"a": l[0] - r[0], "b": l[1] - r[1], "c": l[2] - r[2]}, var
@@ -394,11 +429,21 @@ def _parse_polynomial(question: str, degree: int):
         if not m:
             return None
         pre = q[:m.start(1)].rstrip()
-        if re.search(r"[0-9a-z)]\s*[-+*/]$", pre):
+        if re.search(r"[0-9a-z)]\s*[-+*/]$", pre) or re.search(r"(?:\d[a-z]?|(?<![a-z])[a-z]|\))$", pre):
             return None                              # the expression continues to the left: never read a part
         var = re.search(r"([a-z])(?:\^|\*\*|[³⁴])", m.group(1)).group(1)
-        left = _poly_side(m.group(1).strip(), var, degree)
-        right = _poly_side(m.group(2).strip(), var, degree) if m.group(2) else [0.0] * (degree + 1)
+        if pre.endswith("="):
+            # 12-30: the polynomial is the RIGHT side ('solve y = x^3 for x'): read the left side or decline
+            lhs = _left_side(pre)
+            if lhs is None or m.group(2):
+                return None
+            if _names_a_function(lhs, var, question):
+                left, right = _poly_side(m.group(1).strip(), var, degree), [0.0] * (degree + 1)
+            else:
+                left, right = _poly_side(lhs, var, degree), _poly_side(m.group(1).strip(), var, degree)
+        else:
+            left = _poly_side(m.group(1).strip(), var, degree)
+            right = _poly_side(m.group(2).strip(), var, degree) if m.group(2) else [0.0] * (degree + 1)
         if left is None or right is None:
             return None
         co = [l - r for l, r in zip(left, right)]
